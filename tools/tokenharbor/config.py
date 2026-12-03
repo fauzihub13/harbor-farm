@@ -68,6 +68,11 @@ def _parse_allowed(value) -> list[str]:
 ALLOWED_EMAIL: list[str] = _parse_allowed(_RAW.get("ALLOWED_EMAIL"))
 
 
+# ── account defaults ────────────────────────────────────────────────────────
+ACCOUNT = _RAW.get("account", {})
+DEFAULT_PASSWORD: str = str(ACCOUNT.get("default_password", "JosJisTenanBos2026!@"))
+
+
 # ── tempmail (BlipMail) ─────────────────────────────────────────────────────
 TM = _RAW.get("tempmail", {})
 TEMPMAIL_BASE_URL: str = TM.get("base_url", "https://blipmail.mpruy.my.id")

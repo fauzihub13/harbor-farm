@@ -473,9 +473,25 @@ def _pick_working_proxy_interactive() -> Optional[str]:
     return proxy
 
 
-def _gen_password(length: int = 20) -> str:
-    chars = string.ascii_letters + string.digits + "!@#$%^&*"
-    return "".join(secrets.choice(chars) for _ in range(length))
+_FIRST_NAMES = (
+    "alex", "amanda", "andrew", "anna", "benjamin", "chloe", "daniel", "david",
+    "elena", "ethan", "grace", "hannah", "isaac", "james", "julia", "kevin",
+    "laura", "liam", "lucas", "maya", "mia", "nathan", "nina", "oliver",
+    "olivia", "rachel", "ryan", "sarah", "thomas", "victoria", "william", "zoe",
+)
+_LAST_NAMES = (
+    "anderson", "bennett", "carter", "clark", "collins", "davis", "edwards", "evans",
+    "foster", "garcia", "green", "hall", "harris", "hill", "jackson", "johnson",
+    "king", "lee", "lewis", "martin", "miller", "mitchell", "morgan", "nelson",
+    "parker", "phillips", "reed", "rivera", "roberts", "scott", "turner", "walker",
+)
+_CONSONANTS = "bcdfghjklmnpqrstvwxyz"
+_VOWELS = "aeiou"
+
+
+def _gen_password() -> str:
+    """Return the configured default password for generated accounts."""
+    return config.DEFAULT_PASSWORD
 
 
 _DOMAINS_CACHE: list[str] = []
@@ -514,10 +530,12 @@ def _get_domains(refresh: bool = False) -> list[str]:
 
 
 def _gen_email(domain: Optional[str] = None) -> str:
-    """Generate a random email on one of the usable (BlipMail) domains."""
-    local_part = "th_" + "".join(
-        secrets.choice(string.ascii_lowercase + string.digits) for _ in range(10)
-    )
+    """Generate a readable name-based email on a usable (BlipMail) domain."""
+    first_name = secrets.choice(_FIRST_NAMES)
+    last_name = secrets.choice(_LAST_NAMES)
+    consonant = secrets.choice(_CONSONANTS)
+    vowel = secrets.choice(_VOWELS)
+    local_part = f"{first_name}{last_name}{consonant}{vowel}"
     if domain is None:
         domains = _get_domains()
         if not domains:
@@ -1166,7 +1184,7 @@ def _interactive_menu() -> int:
             email, password = None, None
             if use_custom:
                 email = Prompt.ask("Email", default=_gen_email())
-                password = Prompt.ask("Password", default=_gen_password())
+                password = Prompt.ask("Password", password=True, default=_gen_password())
             _run_full_setup(email=email, password=password)
             console.print(); input("Press Enter to continue...")
 

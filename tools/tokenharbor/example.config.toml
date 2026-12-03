@@ -9,6 +9,10 @@
 # Example: "mpruy.my.id,jsc.my.id"
 ALLOWED_EMAIL = ""
 
+[account]
+# Password used when no custom password is entered in the terminal.
+default_password = "JosJisTenanBos2026!@"
+
 [tokenharbor]
 base_url = "https://tokenharbor.ai"
 turnstile_sitekey = "0x4AAAAAADBuC8Knz1EJZx9-"
