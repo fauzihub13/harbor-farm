@@ -16,6 +16,7 @@ into a hidden ``<input>`` and we read it back through a locator.
 from __future__ import annotations
 
 import threading
+import warnings
 from typing import Optional
 from urllib.parse import unquote, urlsplit
 
@@ -127,6 +128,11 @@ def solve_turnstile(
 
     try:
         from camoufox.sync_api import Camoufox
+        from camoufox._warnings import LeakWarning
+
+        # Camoufox's multi-line fingerprint notices overwhelm the signup progress
+        # output. Keep other Python warnings visible.
+        warnings.filterwarnings("ignore", category=LeakWarning)
     except Exception as e:  # pragma: no cover - environment dependent
         print(f"  Camoufox: not installed ({e}). Run: pip install camoufox && camoufox fetch")
         return None
