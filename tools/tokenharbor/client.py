@@ -13,6 +13,7 @@ Key features:
 
 from __future__ import annotations
 
+import html
 import json
 import random
 import re
@@ -36,6 +37,32 @@ _BODY_LIMIT = 400
 _ERROR_KEYS = ("error", "message", "detail", "description", "digest")
 _RATE_MARKERS = ("a bit fast", "too many sign", "rate limit", "too fast", "try again in")
 _NETWORK_BLOCK = "from this network"
+
+# Exact notice the web UI shows in the "Enable free models?" consent modal.
+# TokenHarbor validates this text on POST /api/me/privacy.
+FREE_MODEL_CONSENT_TEXT = (
+    "DeepSeek V4 Flash, MiMo V2.6 Flash, MiMo V2.5 and DeepSeek V4.1 Flash are "
+    "currently available through explicit free routes. Token Harbor may keep the "
+    "requests and responses you send through free models and use them for service "
+    "diagnostics, safety, optimization, and to evaluate and improve models and "
+    "products. Your consent also covers free models we add later. Our staff may "
+    "read free-route conversations and may use third-party AI tools to help "
+    "analyze them, and the providers that serve free models may use them under "
+    "their own terms, including to train their own models. We do not train models "
+    "on them ourselves. We also use the free-route content you share to infer "
+    "broad interest categories, only to choose which Token Harbor offers and "
+    "promotions we show you on our own website and apps; we do not give them to "
+    "advertisers or other third parties. Token Harbor does not use paid-route "
+    "prompts or responses to train models, and does not store them, apart from a "
+    "cache of up to five minutes and short excerpts kept when an automated safety "
+    "check flags a request. The providers that serve your request process them "
+    "under their own terms.\n\n"
+    "Turn on free models to start using them. You can turn this off anytime. "
+    "Turning this off stops future free-route collection and new interest-category "
+    "processing, and disables free models; your existing interest summary stops "
+    "being used within 20 days, and data already collected while it was on may be "
+    "retained."
+)
 
 
 def _network_blocked(message) -> bool:
@@ -585,16 +612,51 @@ class TokenHarborClient:
             return data
         return data.get("keys", [])
 
+    def _scrape_consent_text(self) -> Optional[str]:
+        """Read the current notice text from the dashboard, if shown there."""
+        try:
+            r = self._get(f"{BASE_URL}/dashboard", timeout=30)
+            picked: list[str] = []
+            for block in re.findall(r"<p[^>]*>(.*?)</p>", r.text, re.S):
+                text = html.unescape(re.sub(r"<[^>]+>", "", block)).strip()
+                if "free routes" in text or "Turn on free models" in text:
+                    picked.append(text)
+            if len(picked) >= 2:
+                return "\n\n".join(picked[:2])
+        except Exception:
+            pass
+        return None
+
     def enable_free_models(self) -> dict:
-        """Accept privacy consent to enable free models."""
-        return self._json_request(
-            "POST",
-            f"{BASE_URL}/api/me/privacy",
-            headers={"Content-Type": "application/json", "Origin": BASE_URL},
-            json={"consent_version": 2, "free_models_enabled": True},
-            cookies=self.session.cookies,
-            timeout=30,
-        )
+        """Accept the free-model notice with the exact web-app payload."""
+        status = self.get_privacy_status()
+        if (
+            status.get("ok")
+            and status.get("free_models_enabled")
+            and status.get("consent_version") == status.get("required_consent_version")
+        ):
+            return status
+
+        payload = {
+            "free_models_enabled": True,
+            "shown_text": FREE_MODEL_CONSENT_TEXT,
+            "screen": "consent_modal",
+            "path": "/dashboard",
+        }
+        options = {
+            "headers": {"Content-Type": "application/json", "Origin": BASE_URL},
+            "cookies": self.session.cookies,
+            "timeout": 30,
+        }
+        url = f"{BASE_URL}/api/me/privacy"
+        result = self._json_request("POST", url, json=payload, **options)
+        if not result.get("ok") and "reload_and_retry" in str(result.get("error") or ""):
+            # The notice text can change; try the live copy from the dashboard.
+            scraped = self._scrape_consent_text()
+            if scraped and scraped != FREE_MODEL_CONSENT_TEXT:
+                payload["shown_text"] = scraped
+                result = self._json_request("POST", url, json=payload, **options)
+        return result
 
     def get_free_tier_status(self) -> dict:
         return self._json_request(
