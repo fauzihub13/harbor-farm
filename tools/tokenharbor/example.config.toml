@@ -39,11 +39,17 @@ enabled = true
 headless = true
 humanize = true
 timeout = 120
-# Launch browser through the same proxy (slower; off by default).
-use_proxy = false
+# Launch the browser through the SAME proxy as the signup request. Keep true:
+# otherwise Turnstile is solved from your real IP and the token is used from
+# the proxy IP, which looks like token replay to TokenHarbor.
+use_proxy = true
 geoip = false
 # Max Camoufox browsers solving simultaneously (each is a full browser).
 max_concurrency = 3
+# On a failed signup, keep the window open showing the raw server-action
+# response (status + message + body) for this many seconds before closing.
+inspect_on_rate_limit = true
+inspect_hold_seconds = 45
 
 [proxy]
 enabled = true
@@ -75,6 +81,17 @@ start_delay = 0.5
 # No global pacing by default: each thread has its own sticky IP, so parallel
 # signups are safe. Set a value > 0 only if you still see burst rate limits.
 signup_interval = 0
+# Minimum spacing between signups across ALL threads (seconds). Set > 0 to
+# avoid burst throttling when several workers share one proxy network/ASN.
+min_signup_interval = 15
+# A network-level block ("... from this network ... in an hour") pauses every
+# worker for the server's duration, capped at this many seconds.
+cooldown_cap = 300
+# Minimum delay between every outgoing HTTP request, across all clients.
+request_interval = 3
+# API 429 retry (server delay like "next request in 8 s" is honored).
+api_retry_attempts = 3
+api_retry_fallback = 3
 # Retries on a rate-limit error, with growing backoff + fresh IP/fingerprint.
 retry_attempts = 2
 retry_backoff = 45

@@ -94,6 +94,10 @@ CAMOUFOX_TIMEOUT: float = float(CF.get("timeout", 120))
 CAMOUFOX_GEOIP: bool = bool(CF.get("geoip", False))
 CAMOUFOX_USE_PROXY: bool = bool(CF.get("use_proxy", False))
 CAMOUFOX_MAX_CONCURRENCY: int = int(CF.get("max_concurrency", 3))
+# Debugging: keep the browser open and show the raw server-action response
+# when a Camoufox-solved signup fails, instead of closing it immediately.
+CAMOUFOX_INSPECT_ON_RATE_LIMIT: bool = bool(CF.get("inspect_on_rate_limit", True))
+CAMOUFOX_INSPECT_HOLD: float = float(CF.get("inspect_hold_seconds", 45))
 
 
 # ── proxy ──────────────────────────────────────────────────────────────────
@@ -124,6 +128,16 @@ THREADS_START_DELAY: float = float(THREADS.get("start_delay", 0.5))
 # ── rate limit (anti "You're doing that a bit fast") ───────────────────────
 RL = _RAW.get("rate_limit", {})
 RATE_SIGNUP_INTERVAL: float = float(RL.get("signup_interval", 0))
+# Floor applied on top of signup_interval to avoid burst signups even when
+# workers use different proxy IPs (TokenHarbor throttles per network/ASN too).
+RATE_MIN_SIGNUP_INTERVAL: float = float(RL.get("min_signup_interval", 15))
+# Max global pause after a network-level block ("from this network ... hour").
+RATE_COOLDOWN_CAP: float = float(RL.get("cooldown_cap", 300))
+# Global spacing between outgoing HTTP requests (all endpoints, all clients).
+REQUEST_INTERVAL: float = float(RL.get("request_interval", 3))
+# API 429 responses ("next request in 8 s") are retried with the server delay.
+RATE_API_RETRY_ATTEMPTS: int = int(RL.get("api_retry_attempts", 3))
+RATE_API_RETRY_FALLBACK: float = float(RL.get("api_retry_fallback", 3))
 RATE_RETRY_ATTEMPTS: int = int(RL.get("retry_attempts", 2))
 RATE_RETRY_BACKOFF: float = float(RL.get("retry_backoff", 45))
 RATE_BACKOFF_MULTIPLIER: float = float(RL.get("backoff_multiplier", 2))
@@ -177,10 +191,10 @@ def session_proxy_url(session_id: str) -> Optional[str]:
         return None
     if not PROXY_ENABLED:
         return None
-    if not PROXY_STICKY:
-        return build_proxy_url(
-            PROXY_PROTOCOL, PROXY_HOST, PROXY_PORT, PROXY_USERNAME or "", PROXY_PASSWORD or ""
-        )
+    # Always pin the session: a shared rotating gateway gives every request a
+    # different IP, which breaks Turnstile/cookie continuity and trips the
+    # "Too many sign-ups from this network" throttle. PROXY_STICKY only
+    # controls whether duplicate IPs are actively rotated (see verify_ip).
     user = PROXY_USERNAME or ""
     if PROXY_SESSION_PARAM:
         user = f"{user}__{PROXY_SESSION_PARAM}.{session_id}"

@@ -172,7 +172,9 @@ camoufox fetch
 
 Options in `[camoufox]`: `enabled`, `headless`, `humanize`, `timeout`,
 `use_proxy` (route the browser through the same proxy), `geoip`, and
-`max_concurrency` (how many browsers solve at once in batch mode).
+`max_concurrency` (how many browsers solve at once in batch mode). When
+`use_proxy = true` Camoufox may warn about geoip; enable `geoip = true` only
+after `pip install 'camoufox[geoip]'`, otherwise ignore the warning.
 
 ### 3. Proxy (optional)
 
@@ -183,6 +185,11 @@ When enabled, configure the DataImpulse rotating gateway credentials in
 `[proxy]`. The CLI builds `protocol://username:password@host:port`
 automatically and scans it before creating accounts — only alive proxies
 are used.
+
+Saat proxy aktif, CLI mengecek dan menampilkan IP keluar sebelum flow berjalan
+(`↳ checking exit IP via proxy...` → `✓ exit IP x.x.x.x`). `verify_ip = true`
+juga memastikan IP tersebut tidak dipakai dua worker sekaligus; jika bentrok, sesi
+proxy diputar ulang.
 
 **Dynamic rotation (per-thread IP):** with `sticky = true`, every worker
 thread appends `__sessid.<unique>` to the username, so DataImpulse exits
@@ -228,6 +235,41 @@ Mitigations built in:
 - **Email domain rotation** — domains auto-fetched from BlipMail and rotated
   across, so signups spread instead of hammering one domain.
 - Per-client User-Agent jitter (Chrome version varies per worker).
+
+Every step reports the HTTP status and the server's real message, e.g.
+`⚠ Sign up · rate limited · HTTP 429 · You're doing that a bit fast · retry in 45s`.
+A server-sent `Retry-After` header overrides `retry_backoff`, otherwise a
+duration in the server message ("Please try again in an hour") is used; 5xx
+responses are retried with the same backoff. Non-retryable errors (4xx) stop
+immediately with their status and message shown.
+
+All outgoing HTTP calls are globally spaced by `[rate_limit].request_interval`
+(default 3s). JSON endpoints (`/api/keys`, `/api/me/privacy`, `/v1/chat/...`)
+automatically retry a `429` using the delay in the response message, e.g.
+`Rate limit reached. You can send your next request in 8 s.` → wait 8s and
+resend (`api_retry_attempts`, fallback `api_retry_fallback`).
+
+HTTP 200 does not mean success here: Next.js Server Actions return 200 with the
+error inside the RSC payload. With Camoufox as solver, a failed signup keeps the
+browser window open showing HTTP status, message and raw response for
+`inspect_hold_seconds` (default 45) before closing. Turn off via
+`[camoufox] inspect_on_rate_limit = false`.
+
+TokenHarbor's login page now issues a `precheck_token` via
+`GET /api/auth/signup-precheck?fp=<device_fingerprint>` and submits it with the
+signup form. The client fetches it per signup and refreshes it once when the
+server returns the exact network-block error, matching the site's own JavaScript.
+A stale/missing token is the main cause of "Too many sign-ups from this network"
+even when a proxy is used.
+
+A proxy alone does not defeat "Too many sign-ups from this network": TokenHarbor
+also throttles per network/ASN, and a Turnstile token solved on the host IP but
+submitted through a proxy looks like replay. The solver therefore uses the same
+pinned proxy session as the signup POST, signups are spaced globally by
+`min_signup_interval`, and a network-level block pauses all workers
+(`cooldown_cap`) instead of retrying 3x from the same flagged network. A
+datacenter gateway whose whole ASN is flagged still needs a different (e.g.
+residential) proxy provider.
 
 > When proxy is disabled, all workers share your host IP — use single-thread
 > (`[threads].enabled = false`) to avoid per-IP rate limits.

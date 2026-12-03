@@ -16,8 +16,12 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
+import threading
 import uuid
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional
 
 import requests
@@ -27,6 +31,192 @@ from tools.tokenharbor.capsolver import solve_turnstile
 
 BASE_URL = config.BASE_URL
 TURNSTILE_SITEKEY = config.TURNSTILE_SITEKEY
+
+_BODY_LIMIT = 400
+_ERROR_KEYS = ("error", "message", "detail", "description", "digest")
+_RATE_MARKERS = ("a bit fast", "too many sign", "rate limit", "too fast", "try again in")
+_NETWORK_BLOCK = "from this network"
+
+
+def _network_blocked(message) -> bool:
+    lowered = str(message or "").lower()
+    return _NETWORK_BLOCK in lowered or "too many sign-ups" in lowered
+
+
+# Serialise outgoing requests: a 3s gap avoids the API's burst limiter even
+# when several accounts run in parallel.
+_REQUEST_GATE_LOCK = threading.Lock()
+_LAST_REQUEST_AT = [0.0]
+
+
+def _pace_request() -> None:
+    interval = max(0.0, config.REQUEST_INTERVAL)
+    if interval <= 0:
+        return
+    with _REQUEST_GATE_LOCK:
+        wait = (_LAST_REQUEST_AT[0] + interval) - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_REQUEST_AT[0] = time.time()
+
+
+def _api_message(data: dict) -> str:
+    """Extract an error message from flat or nested API error payloads."""
+    for key in ("error", "message", "detail"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            for inner in ("message", "error", "detail"):
+                nested = value.get(inner)
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+    return ""
+
+
+def _is_api_rate_limit(result) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if result.get("status") == 429:
+        return True
+    code = str(result.get("api_code") or "").lower()
+    message = str(result.get("error") or "").lower()
+    return "rate_limit" in code or "rate limit reached" in message
+
+
+def _needs_reload(result) -> bool:
+    text = str(result.get("error") or result.get("api_code") or "") if isinstance(result, dict) else str(result)
+    return "reload_and_retry" in text.lower()
+
+
+def _api_retry_delay(result) -> Optional[float]:
+    """Read 'You can send your next request in 8 s' from a 429 response."""
+    text = str(result.get("error") or result.get("message") or "") if isinstance(result, dict) else str(result)
+    match = re.search(
+        r"(?:next request in|retry in|try again in|wait)\s+"
+        r"(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?|m|min|minutes?)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    amount, unit = float(match.group(1)), match.group(2).lower()
+    if unit == "ms":
+        return max(0.0, amount / 1000)
+    if unit.startswith("m"):
+        return amount * 60
+    return amount
+
+
+def _snippet(value) -> str:
+    """One-line, bounded text for logs and error messages."""
+    return re.sub(r"\s+", " ", str(value or "").strip())[:_BODY_LIMIT]
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse Retry-After (delta-seconds or HTTP date) into seconds."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _error_result(
+    status: Optional[int],
+    message: Optional[str] = None,
+    body: str = "",
+    retry_after: Optional[float] = None,
+    raw: str = "",
+) -> dict:
+    """Uniform failure shape: HTTP status + real message + raw snippet."""
+    parts = []
+    if status is not None:
+        parts.append(f"HTTP {status}")
+    detail = _snippet(message)
+    if not detail:
+        detail = _snippet(body)
+    if detail:
+        parts.append(detail)
+    return {
+        "ok": False,
+        "error": " · ".join(parts) or "Request failed",
+        "status": status,
+        "body": _snippet(body),
+        "raw": raw or body,
+        "retry_after": retry_after,
+    }
+
+
+def _find_error(data, keys: tuple[str, ...]) -> Optional[str]:
+    """Find the first real error string in an RSC/JSON payload."""
+    if isinstance(data, dict):
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip() and not value.startswith("$"):
+                return value.strip()
+        for value in data.values():
+            found = _find_error(value, keys)
+            if found:
+                return found
+    elif isinstance(data, list):
+        for value in data:
+            found = _find_error(value, keys)
+            if found:
+                return found
+    return None
+
+
+def _action_error(text: str, status: int = 200) -> Optional[str]:
+    """Extract a server-action error from a Next.js RSC/JSON response."""
+    # Success payloads often carry a harmless "message" prop — only accept
+    # error/digest there. Other keys are considered only on failure statuses.
+    keys = _ERROR_KEYS if status >= 400 else ("error", "digest")
+    for line in (text or "").strip().split("\n"):
+        if ":" not in line:
+            continue
+        _, payload = line.split(":", 1)
+        try:
+            found = _find_error(json.loads(payload), keys)
+        except (ValueError, json.JSONDecodeError):
+            continue
+        if found:
+            return found
+    try:
+        return _find_error(json.loads(text), keys)
+    except (ValueError, json.JSONDecodeError):
+        return None
+
+
+def _json_or_error(r: requests.Response) -> dict:
+    """Parse a JSON endpoint response, preserving status/message on failure."""
+    try:
+        data = r.json()
+    except ValueError:
+        data = None
+    if r.ok and isinstance(data, dict):
+        return data
+    if isinstance(data, dict):
+        message = _api_message(data)
+        result = _error_result(r.status_code, message, r.text)
+        error_value = data.get("error")
+        code = data.get("code") or (
+            error_value.get("code") if isinstance(error_value, dict) else None
+        )
+        if code:
+            result["api_code"] = str(code)
+        result["message"] = message
+        return result
+    return _error_result(r.status_code, None, r.text)
 
 
 def _jittered_user_agent(base: str) -> str:
@@ -61,17 +251,20 @@ class TokenHarborClient:
         self._fingerprint: str = str(uuid.uuid4())
         self._timezone: str = config.TIMEZONE
         self._access_token: Optional[str] = None
+        self._turnstile_session = None  # kept-open Camoufox window, if any
 
     # ------------------------------------------------------------------
     # HTTP helpers
     # ------------------------------------------------------------------
 
     def _get(self, url: str, **kwargs) -> requests.Response:
+        _pace_request()
         if self._proxies:
             kwargs.setdefault("proxies", self._proxies)
         return self.session.get(url, **kwargs)
 
     def _post(self, url: str, **kwargs) -> requests.Response:
+        _pace_request()
         if self._proxies:
             kwargs.setdefault("proxies", self._proxies)
         return self.session.post(url, **kwargs)
@@ -122,21 +315,61 @@ class TokenHarborClient:
     # Turnstile
     # ------------------------------------------------------------------
 
-    def _solve_turnstile(self, page_url: str, timeout: Optional[float] = None) -> Optional[str]:
+    def _solve_turnstile(
+        self,
+        page_url: str,
+        timeout: Optional[float] = None,
+        keep_open: bool = False,
+        use_proxy: Optional[bool] = None,
+    ) -> Optional[str]:
         """
         Solve Turnstile via the configured solver (Capsolver or Camoufox).
 
-        The dispatcher chooses based on ``[capsolver] enabled``; when Capsolver
-        is off/no key, it uses the keyless Camoufox solver. When ``timeout`` is
-        None, each solver uses its own configured timeout. Returns token or None.
+        With ``keep_open`` the Camoufox solver returns a SolveSession (browser
+        still open) instead of a bare token; the token is stored on the client
+        so a failed signup can display the raw response in that window.
         """
-        return solve_turnstile(
+        result = solve_turnstile(
             page_url=page_url,
             sitekey=TURNSTILE_SITEKEY,
             api_key=self._capsolver_key,
             timeout=timeout,
             proxy=self._proxy,
+            keep_open=keep_open,
+            use_proxy=use_proxy,
         )
+        if hasattr(result, "token") and hasattr(result, "show_response"):
+            self._turnstile_session = result
+            return result.token
+        self._turnstile_session = None
+        return result
+
+    # ------------------------------------------------------------------
+    # Signup precheck (TokenHarbor anti-abuse gate)
+    # ------------------------------------------------------------------
+
+    def _fetch_precheck_token(self) -> Optional[str]:
+        """
+        Get a fresh signup-precheck token for this device fingerprint.
+
+        The web app calls ``GET /api/auth/signup-precheck?fp=...`` on page load
+        and submits the token as ``precheck_token``. Without it, signups from a
+        proxy network get "Too many sign-ups from this network" immediately.
+        """
+        try:
+            r = self._get(
+                f"{BASE_URL}/api/auth/signup-precheck",
+                params={"fp": self._fingerprint},
+                headers={"Accept": "application/json", "Origin": BASE_URL},
+                timeout=20,
+            )
+            if not r.ok:
+                return None
+            data = r.json()
+            token = data.get("token") if isinstance(data, dict) else None
+            return token if isinstance(token, str) and token else None
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Next.js Server Action helpers
@@ -195,25 +428,44 @@ class TokenHarborClient:
                 "sec-fetch-site": "same-origin",
             },
             data=body,
+            timeout=60,
         )
 
-        # Parse RSC response for real errors (not React refs like $d, $f)
-        for line in r.text.strip().split("\n"):
-            try:
-                _, data = line.split(":", 1)
-                parsed = json.loads(data)
-                if isinstance(parsed, dict) and "error" in parsed:
-                    err = parsed["error"]
-                    # React references ($d, $f, etc.) are not real errors
-                    if isinstance(err, str) and not err.startswith("$"):
-                        return {"ok": False, "error": err}
-            except (ValueError, json.JSONDecodeError):
-                continue
+        retry_after = _parse_retry_after(r.headers.get("Retry-After"))
+        # RSC payloads carry errors inside flight lines (e.g. 1:{"error":"..."}).
+        message = _action_error(r.text, r.status_code)
+        if not message:
+            # Some throttles reply 200 with plain text instead of an RSC error.
+            body = _snippet(r.text).lower()
+            if any(marker in body for marker in _RATE_MARKERS):
+                message = _snippet(r.text)
+        if message:
+            return _error_result(r.status_code, message, r.text, retry_after, raw=r.text)
 
-        # Success indicators: 303 redirect, auth cookies, or 200 with no real error
+        # Success indicators: 303 redirect, auth cookies, or 200 with no error
         if r.status_code in (200, 303):
-            return {"ok": True}
-        return {"ok": False, "error": f"HTTP {r.status_code}"}
+            return {"ok": True, "status": r.status_code}
+        return _error_result(r.status_code, None, r.text, retry_after, raw=r.text)
+
+    def _json_request(self, method: str, url: str, **kwargs) -> dict:
+        """JSON endpoint with paced requests and 429 retry using server delay."""
+        attempts = max(1, config.RATE_API_RETRY_ATTEMPTS)
+        result: dict = {"ok": False, "error": "Request failed"}
+        for attempt in range(1, attempts + 1):
+            send = self._get if method.upper() == "GET" else self._post
+            result = _json_or_error(send(url, **kwargs))
+            if _needs_reload(result) and attempt < attempts:
+                # Server asked for a fresh page/session before retrying.
+                self._ensure_deployment_info()
+                time.sleep(max(1.0, config.RATE_API_RETRY_FALLBACK))
+                continue
+            if not _is_api_rate_limit(result) or attempt == attempts:
+                return result
+            wait = _api_retry_delay(result) or max(
+                0.0, config.RATE_API_RETRY_FALLBACK
+            )
+            time.sleep(wait)
+        return result
 
     # ------------------------------------------------------------------
     # Public API
@@ -224,37 +476,66 @@ class TokenHarborClient:
         self._fingerprint = str(uuid.uuid4())
         self._ensure_deployment_info()
 
-        turnstile_token = self._solve_turnstile(f"{BASE_URL}/login?mode=signup")
+        # Only Camoufox has a browser window to keep open; Capsolver has none.
+        use_camoufox = not (config.CAPSOLVER_ENABLED and self._capsolver_key)
+        keep_open = use_camoufox and config.CAMOUFOX_INSPECT_ON_RATE_LIMIT
+        turnstile_token = self._solve_turnstile(
+            f"{BASE_URL}/login?mode=signup",
+            keep_open=keep_open,
+            # Solve and submit from the same exit IP; a token solved on the
+            # host IP but used via proxy looks like replay and gets throttled.
+            use_proxy=bool(self._proxy),
+        )
         if not turnstile_token:
             return {"ok": False, "error": "Turnstile solve failed"}
 
-        return self._call_server_action(
-            self._signup_action_hash,
-            [
-                ("cf-turnstile-response", turnstile_token),
-                ("email", email),
-                ("password", password),
-                ("invite_code", ""),
-            ],
-            mode="signup",
+        precheck = self._fetch_precheck_token()
+        fields = [
+            ("cf-turnstile-response", turnstile_token),
+            ("precheck_token", precheck or ""),
+            ("email", email),
+            ("password", password),
+            ("invite_code", ""),
+        ]
+        result = self._call_server_action(
+            self._signup_action_hash, fields, mode="signup"
         )
+        if not result.get("ok") and _network_blocked(result.get("error")):
+            # Mirror the web app: on this exact error it refreshes the precheck
+            # token and retries once with the same fingerprint + session.
+            fresh = self._fetch_precheck_token()
+            if fresh and fresh != precheck:
+                fields = [
+                    (name, fresh if name == "precheck_token" else value)
+                    for name, value in fields
+                ]
+                result = self._call_server_action(
+                    self._signup_action_hash, fields, mode="signup"
+                )
+        if not result.get("ok") and self._turnstile_session is not None:
+            # Show the real server-action response in the still-open browser,
+            # then close it after the configured inspection window.
+            self._turnstile_session.show_response(result)
+            self._turnstile_session.close()
+            self._turnstile_session = None
+        return result
 
-    def verify_email(self, url_or_token: str) -> bool:
-        """Verify email via verification link."""
+    def verify_email(self, url_or_token: str) -> dict:
+        """Verify email via verification link. Returns status + message."""
         url = url_or_token if url_or_token.startswith("http") else f"{BASE_URL}/verify-email?token={url_or_token}"
-        r = self._get(url, allow_redirects=True)
-        return "verify=success" in r.url or "success" in r.url.lower()
+        r = self._get(url, allow_redirects=True, timeout=30)
+        if "verify=success" in r.url or "success" in r.url.lower():
+            return {"ok": True, "status": r.status_code, "url": r.url}
+        return _error_result(r.status_code, None, r.text)
 
     def login(self, email: str, password: str) -> dict:
-        """Login and store auth cookies."""
+        """Login and store auth cookies. Sign-in needs no Turnstile token."""
         self._ensure_deployment_info()
 
-        turnstile_token = self._solve_turnstile(f"{BASE_URL}/login")
-
+        # TokenHarbor only renders Turnstile on the signup form. Launching
+        # Camoufox here is wasted work and can hit Playwright's sync/async loop
+        # conflict right after a kept-open signup browser.
         fields = [("email", email), ("password", password)]
-        if turnstile_token:
-            fields.insert(0, ("cf-turnstile-response", turnstile_token))
-
         result = self._call_server_action(self._signin_action_hash, fields, mode="signin")
         if result.get("ok"):
             self._access_token = self._extract_access_token()
@@ -282,55 +563,63 @@ class TokenHarborClient:
 
     def create_api_key(self, label: str = "auto-cli") -> dict:
         """Create a new API key. Returns full response including plaintext."""
-        r = self._post(
+        return self._json_request(
+            "POST",
             f"{BASE_URL}/api/keys",
             headers={"Content-Type": "application/json", "Origin": BASE_URL},
             json={"label": label},
             cookies=self.session.cookies,
+            timeout=30,
         )
-        return r.json() if r.ok else {"error": r.text}
 
-    def list_api_keys(self) -> list[dict]:
-        """List all API keys."""
-        r = self._get(
+    def list_api_keys(self):
+        """List all API keys (error dict on failure)."""
+        data = self._json_request(
+            "GET",
             f"{BASE_URL}/api/keys",
             headers={"Content-Type": "application/json", "Origin": BASE_URL},
             cookies=self.session.cookies,
+            timeout=30,
         )
-        return r.json().get("keys", []) if r.ok else []
+        if "error" in data:
+            return data
+        return data.get("keys", [])
 
     def enable_free_models(self) -> dict:
         """Accept privacy consent to enable free models."""
-        r = self._post(
+        return self._json_request(
+            "POST",
             f"{BASE_URL}/api/me/privacy",
             headers={"Content-Type": "application/json", "Origin": BASE_URL},
             json={"consent_version": 2, "free_models_enabled": True},
             cookies=self.session.cookies,
+            timeout=30,
         )
-        return r.json() if r.ok else {"error": r.text}
 
     def get_free_tier_status(self) -> dict:
-        r = self._get(
+        return self._json_request(
+            "GET",
             f"{BASE_URL}/api/me/free-tier",
             headers={"Content-Type": "application/json", "Origin": BASE_URL},
             cookies=self.session.cookies,
+            timeout=30,
         )
-        return r.json() if r.ok else {"error": r.text}
 
     def get_privacy_status(self) -> dict:
-        r = self._get(
+        return self._json_request(
+            "GET",
             f"{BASE_URL}/api/me/privacy",
             headers={"Content-Type": "application/json", "Origin": BASE_URL},
             cookies=self.session.cookies,
+            timeout=30,
         )
-        return r.json() if r.ok else {"error": r.text}
 
     def chat(self, api_key: str, model: str, message: str) -> dict:
         """Test API key with a chat completion."""
-        r = requests.post(
+        return self._json_request(
+            "POST",
             f"{BASE_URL}/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
             json={"model": model, "messages": [{"role": "user", "content": message}], "max_tokens": 50},
             timeout=30,
         )
-        return r.json() if r.ok else {"error": r.text, "status": r.status_code}

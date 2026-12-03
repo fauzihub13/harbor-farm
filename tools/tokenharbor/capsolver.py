@@ -35,7 +35,9 @@ def solve_turnstile(
     poll_interval: Optional[float] = None,
     proxy: Optional[str] = None,
     session: Optional[requests.Session] = None,
-) -> Optional[str]:
+    keep_open: bool = False,
+    use_proxy: Optional[bool] = None,
+):
     """
     Solve a Turnstile challenge with the configured solver.
 
@@ -63,6 +65,8 @@ def solve_turnstile(
         sitekey=sitekey,
         timeout=timeout,
         proxy=proxy,
+        keep_open=keep_open,
+        use_proxy=use_proxy,
     )
 
 

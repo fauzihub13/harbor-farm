@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import secrets
 import string
 import sys
@@ -41,6 +42,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
 from rich.prompt import Prompt, Confirm, IntPrompt
+from rich.markup import escape
 from rich import box
 
 console = Console()
@@ -52,6 +54,8 @@ _USED_IPS_LOCK = threading.Lock()
 # paces signup submissions across threads (anti rate-limit)
 _SIGNUP_GATE_LOCK = threading.Lock()
 _LAST_SIGNUP_AT: list[float] = [0.0]
+_COOLDOWN_UNTIL: list[float] = [0.0]
+_ADAPTIVE_INTERVAL: list[float] = [0.0]
 
 
 def _log(*args, **kwargs) -> None:
@@ -89,7 +93,7 @@ def _step_reporter(tag: str = "", numbered: bool = True):
     def report(key: str, status: str, detail: str = "") -> None:
         label = _STEP_LABEL.get(key, key)
         pos = f"[dim]{_STEP_NO.get(key, 0)}/{_STEP_TOTAL}[/dim] " if numbered else ""
-        suffix = f" [dim]· {detail}[/dim]" if detail else ""
+        suffix = f" [dim]· {escape(detail)}[/dim]" if detail else ""
         if status == "start":
             started[key] = time.time()
             extra = f" [dim]({detail})[/dim]" if detail else ""
@@ -104,7 +108,7 @@ def _step_reporter(tag: str = "", numbered: bool = True):
             dur = time.time() - started.get(key, time.time())
             _log(f"  {prefix}{pos}[red]✗ {label}[/red] [dim]{dur:4.1f}s[/dim]")
             if detail:
-                _log(f"       [red]{detail}[/red]")
+                _log(f"       [red]{escape(detail)}[/red]")
 
     return report
 
@@ -120,28 +124,112 @@ _RATE_LIMIT_MARKERS = (
 )
 
 
-def _is_rate_limited(error: Optional[str]) -> bool:
-    """Detect TokenHarbor rate-limit errors ("a bit fast", "too many", ...)."""
-    if not error:
-        return False
-    lowered = error.lower()
+def _is_rate_limited(result) -> bool:
+    """Detect rate limits by HTTP 429 or server message."""
+    if isinstance(result, dict):
+        if result.get("status") == 429:
+            return True
+        error = result.get("error")
+    else:
+        error = str(result) if result else None
+    lowered = str(error or "").lower()
     return any(marker in lowered for marker in _RATE_LIMIT_MARKERS)
+
+
+def _format_error(result) -> str:
+    """One-line error with HTTP status and the real server message."""
+    if isinstance(result, dict):
+        error = str(result.get("error") or "Unknown error")
+        status = result.get("status")
+    else:
+        error, status = str(result or "Unknown error"), None
+    if status and not error.startswith(f"HTTP {status}"):
+        error = f"HTTP {status} · {error}"
+    return error[:240]
+
+
+def _message_delay(text) -> Optional[float]:
+    """Parse a retry duration from the server message ('in an hour', 'in 45s')."""
+    match = re.search(
+        r"(?:try again in|retry in|wait|in)\s+(an?|one|\d+)\s*"
+        r"(hours?|minutes?|seconds?|hrs?|mins?|secs?|h|m|s)\b",
+        str(text or "").lower(),
+    )
+    if not match:
+        return None
+    word, unit = match.groups()
+    amount = 1.0 if word in ("a", "an", "one") else float(word)
+    if unit.startswith(("h", "hr")):
+        amount *= 3600
+    elif unit.startswith(("m", "min")):
+        amount *= 60
+    return amount if amount > 0 else None
+
+
+def _retry_reason(result) -> Optional[str]:
+    """Whether a failed result is worth retrying, and why."""
+    if _is_rate_limited(result):
+        return "rate limited"
+    status = result.get("status") if isinstance(result, dict) else None
+    if status and 500 <= status < 600:
+        return f"HTTP {status}"
+    return None
 
 
 def _pace_signup() -> None:
     """
-    Block until ``signup_interval`` has elapsed since the last signup
-    submission (global, across all threads) to avoid burst rate limits.
+    Block until the global spacing (and any active cooldown) has elapsed.
+    Applies across all threads so parallel workers cannot burst together.
     """
-    interval = max(0.0, config.RATE_SIGNUP_INTERVAL)
-    if interval <= 0:
-        return
+    interval = max(
+        0.0,
+        config.RATE_SIGNUP_INTERVAL,
+        config.RATE_MIN_SIGNUP_INTERVAL,
+        _ADAPTIVE_INTERVAL[0],
+    )
+    while True:
+        with _SIGNUP_GATE_LOCK:
+            now = time.time()
+            cooldown = _COOLDOWN_UNTIL[0] - now
+            if cooldown > 0:
+                wait = cooldown
+            else:
+                wait = (_LAST_SIGNUP_AT[0] + interval) - now
+                if wait <= 0:
+                    _LAST_SIGNUP_AT[0] = time.time()
+                    return
+        time.sleep(min(wait, 5.0))
+
+
+def _is_network_block(result) -> bool:
+    """Network/ASN-level throttle — retrying from the same proxy pool won't help."""
+    error = result.get("error") if isinstance(result, dict) else result
+    lowered = str(error or "").lower()
+    return "from this network" in lowered or "too many sign-ups" in lowered
+
+
+def _note_network_block(result, report=None) -> None:
+    """Pause every worker after a network-level block instead of retrying."""
+    requested = _message_delay(result.get("error")) or 3600.0
+    capped = min(requested, max(0.0, config.RATE_COOLDOWN_CAP))
     with _SIGNUP_GATE_LOCK:
-        now = time.time()
-        wait = (_LAST_SIGNUP_AT[0] + interval) - now
-        if wait > 0:
-            time.sleep(wait)
-        _LAST_SIGNUP_AT[0] = time.time()
+        _COOLDOWN_UNTIL[0] = max(_COOLDOWN_UNTIL[0], time.time() + capped)
+        _ADAPTIVE_INTERVAL[0] = max(_ADAPTIVE_INTERVAL[0], min(capped, 60.0))
+    detail = (
+        f"network-level block · all workers paused {capped:.0f}s "
+        f"(server asked {requested:.0f}s)"
+    )
+    if report:
+        report("signup", "warn", detail=detail)
+    else:
+        _log(f"  [yellow]⚠ {escape(detail)}[/yellow]")
+
+
+def _reset_pacing() -> None:
+    with _SIGNUP_GATE_LOCK:
+        _LAST_SIGNUP_AT[0] = 0.0
+        _COOLDOWN_UNTIL[0] = 0.0
+        _ADAPTIVE_INTERVAL[0] = 0.0
 
 
 def _signup_with_retry(email, password, capsolver_key, proxy, report=None):
@@ -153,25 +241,44 @@ def _signup_with_retry(email, password, capsolver_key, proxy, report=None):
     """
     attempts = max(1, 1 + config.RATE_RETRY_ATTEMPTS)
     backoff = config.RATE_RETRY_BACKOFF
-    last_error = "Signup failed"
+    last_result: dict = {"ok": False, "error": "Signup failed"}
+    client = TokenHarborClient(capsolver_key=capsolver_key, proxy=proxy)
     for attempt in range(1, attempts + 1):
         if report and attempt > 1:
             report("signup", "start", detail=f"retry {attempt}/{attempts}")
         _pace_signup()
+        # Fresh client per attempt: new fingerprint, proxy and cookies.
         client = TokenHarborClient(capsolver_key=capsolver_key, proxy=proxy)
         result = client.signup(email, password)
+        last_result = result
         if result.get("ok"):
             return client, result
-        last_error = str(result.get("error") or "Signup failed")
-        if not _is_rate_limited(last_error):
+        if _is_network_block(result):
+            # Retrying from the same proxy network would only extend the ban.
+            _note_network_block(result, report)
+            return client, result
+        reason = _retry_reason(result)
+        if not reason:
             return client, result
         if attempt < attempts:
-            wait = backoff * (config.RATE_BACKOFF_MULTIPLIER ** (attempt - 1))
+            header_wait = result.get("retry_after")
+            message_wait = _message_delay(result.get("error"))
+            if header_wait:
+                wait, source = float(header_wait), "Retry-After"
+            elif message_wait:
+                wait, source = message_wait, "server message"
+            else:
+                wait = backoff * (config.RATE_BACKOFF_MULTIPLIER ** (attempt - 1))
+                source = "config"
             if report:
-                report("signup", "warn", detail=f"rate limited — retry in {wait:.0f}s")
+                report(
+                    "signup", "warn",
+                    detail=f"{reason} · {_format_error(result)} · "
+                           f"retry in {wait:.0f}s ({source})",
+                )
             time.sleep(wait)
             proxy = _get_fresh_proxy()[0] or proxy
-    return TokenHarborClient(capsolver_key=capsolver_key, proxy=proxy), {"ok": False, "error": last_error}
+    return client, last_result
 
 # ── local imports ───────────────────────────────────────────────────────────
 from tools.tokenharbor.client import TokenHarborClient
@@ -223,8 +330,10 @@ def _load_random_proxy() -> Optional[str]:
     return random.choice(proxies) if proxies else None
 
 
-def _proxy_exit_ip(proxy: str, timeout: Optional[float] = None) -> Optional[str]:
-    """Return the exit IP for a proxy, or None if unreachable."""
+def _proxy_exit_ip(
+    proxy: str, timeout: Optional[float] = None, quiet: bool = False
+) -> Optional[str]:
+    """Return the exit IP for a proxy. Logs the result unless ``quiet``."""
     import requests as _r
 
     timeout = config.PROXY_CHECK_TIMEOUT if timeout is None else timeout
@@ -235,10 +344,20 @@ def _proxy_exit_ip(proxy: str, timeout: Optional[float] = None) -> Optional[str]
             timeout=timeout,
         )
         if not resp.ok:
+            if not quiet:
+                _log(f"  [yellow]⚠ exit IP check failed — HTTP {resp.status_code}[/yellow]")
             return None
         data = resp.json()
-        return data.get("ip") if isinstance(data, dict) else None
-    except Exception:
+        ip = data.get("ip") if isinstance(data, dict) else None
+        if not quiet:
+            if ip:
+                _log(f"  [green]✓ exit IP {ip}[/green]")
+            else:
+                _log("  [yellow]⚠ exit IP check returned no IP[/yellow]")
+        return ip
+    except Exception as e:
+        if not quiet:
+            _log(f"  [yellow]⚠ exit IP check failed — {type(e).__name__}[/yellow]")
         return None
 
 
@@ -256,17 +375,21 @@ def _get_fresh_proxy() -> tuple[Optional[str], Optional[str]]:
 
     attempts = max(1, config.PROXY_MAX_IP_RETRIES)
     last_ip: Optional[str] = None
-    for _ in range(attempts):
-        ip = _proxy_exit_ip(gateway)
+    for attempt in range(1, attempts + 1):
+        _log(f"  [dim]↳ checking exit IP via proxy ({attempt}/{attempts})...[/dim]")
+        ip = _proxy_exit_ip(gateway, quiet=True)
         if not ip:
+            _log("  [yellow]⚠ no exit IP — retrying with a new session[/yellow]")
             time.sleep(1)
             continue
         last_ip = ip
+        _log(f"  [green]✓ exit IP {ip}[/green]")
         with _USED_IPS_LOCK:
-            if ip not in _USED_IPS:
+            if not config.PROXY_VERIFY_IP or ip not in _USED_IPS:
                 _USED_IPS.add(ip)
                 return gateway, ip
         # IP already claimed by another thread — rotate to a new session.
+        _log(f"  [yellow]⚠ exit IP {ip} already used — rotating session[/yellow]")
         gateway = config.session_proxy_url(config.new_session_id())
     return gateway, last_ip
 
@@ -311,26 +434,43 @@ def _pick_working_proxy_interactive() -> Optional[str]:
     """Pick a usable proxy: a fresh sticky session when available, else scan list."""
     gateway = config.session_proxy_url(config.new_session_id())
     if gateway:
-        console.print("[bold cyan]Checking rotating proxy...[/bold cyan]")
-        if _check_proxy(gateway):
-            console.print("  [green]✓ rotating proxy alive[/green]")
-            return gateway
-        console.print("  [red]✗ rotating proxy unreachable[/red]")
-        return None
+        _log("[bold cyan]Checking rotating proxy...[/bold cyan]")
+        if not _check_proxy(gateway):
+            _log("  [red]✗ rotating proxy unreachable[/red]")
+            return None
+        _log("  [green]✓ rotating proxy alive[/green]")
+        _log("  [dim]↳ checking exit IP via proxy...[/dim]")
+        ip = _proxy_exit_ip(gateway, quiet=True)
+        if ip:
+            _log(f"  [green]✓ exit IP {ip}[/green]")
+        elif config.PROXY_VERIFY_IP:
+            _log("  [red]✗ exit IP check failed[/red]")
+            return None
+        else:
+            _log("  [yellow]⚠ exit IP unknown — continuing[/yellow]")
+        return gateway
 
     all_proxies = _load_all_proxies()
     if not all_proxies:
-        console.print("[yellow]No proxies configured[/yellow]")
+        _log("[yellow]No proxies configured[/yellow]")
         return None
 
-    console.print(f"[bold cyan]Checking {len(all_proxies)} proxies...[/bold cyan]")
+    _log(f"[bold cyan]Checking {len(all_proxies)} proxies...[/bold cyan]")
     alive, dead = _check_all_proxies(all_proxies)
     if not alive:
-        console.print(f"[red]✗ All {len(dead)} proxies are dead![/red]")
+        _log(f"[red]✗ All {len(dead)} proxies are dead![/red]")
         return None
 
-    console.print(f"  [green]✓ {len(alive)} alive[/green]  [red]✗ {len(dead)} dead[/red]")
-    return random.choice(alive)
+    _log(f"  [green]✓ {len(alive)} alive[/green]  [red]✗ {len(dead)} dead[/red]")
+    proxy = random.choice(alive)
+    _log("  [dim]↳ checking exit IP via proxy...[/dim]")
+    ip = _proxy_exit_ip(proxy, quiet=True)
+    if ip:
+        _log(f"  [green]✓ exit IP {ip}[/green]")
+    elif config.PROXY_VERIFY_IP:
+        _log("[red]✗ exit IP check failed[/red]")
+        return None
+    return proxy
 
 
 def _gen_password(length: int = 20) -> str:
@@ -502,9 +642,10 @@ def _run_single_setup(
     report("signup", "start", detail=f"via {_solver_name()}")
     client, result = _signup_with_retry(email, password, capsolver_key, proxy, report)
     if not result.get("ok"):
-        report("signup", "fail", detail=str(result.get("error")))
-        return {"error": f"Signup failed: {result.get('error')}"}
-    report("signup", "ok")
+        message = _format_error(result)
+        report("signup", "fail", detail=message)
+        return {"error": f"Signup failed: {message}"}
+    report("signup", "ok", detail=f"HTTP {result.get('status', '?')}")
 
     # ── step 2: wait for verification email ─────────────────────────────
     report("email", "start")
@@ -516,33 +657,45 @@ def _run_single_setup(
 
     # ── step 3: verify email ────────────────────────────────────────────
     report("verify", "start")
-    if client.verify_email(verification):
-        report("verify", "ok")
+    verify_result = client.verify_email(verification)
+    if verify_result.get("ok"):
+        report("verify", "ok", detail=f"HTTP {verify_result.get('status', '?')}")
     else:
-        report("verify", "warn", detail="not confirmed — continuing")
+        report("verify", "warn", detail=f"{_format_error(verify_result)} — continuing")
 
     # ── step 4: login ───────────────────────────────────────────────────
     report("login", "start")
     login_result = client.login(email, password)
     if not login_result.get("ok"):
-        report("login", "fail", detail=str(login_result.get("error")))
-        return {"error": f"Login failed for {email}: {login_result.get('error')}"}
-    report("login", "ok")
+        message = _format_error(login_result)
+        report("login", "fail", detail=message)
+        return {"error": f"Login failed for {email}: {message}"}
+    report("login", "ok", detail=f"HTTP {login_result.get('status', '?')}")
 
     # ── step 5: create API key ──────────────────────────────────────────
     report("key", "start")
     key_result = client.create_api_key("auto-cli")
     api_key = key_result.get("plaintext") or key_result.get("key", {}).get("plaintext")
     if not api_key:
-        report("key", "fail", detail="no plaintext key returned")
-        return {"error": f"API key failed for {email}"}
+        message = _format_error(key_result)
+        report("key", "fail", detail=message)
+        return {"error": f"API key failed for {email}: {message}"}
     report("key", "ok", detail=api_key[:18] + "…")
 
     # ── step 6: enable free models ──────────────────────────────────────
     report("free", "start")
     free_result = client.enable_free_models()
-    free_enabled = free_result.get("ok") or free_result.get("free_models_enabled")
-    report("free", "ok" if free_enabled else "warn", detail="" if free_enabled else "not confirmed")
+    free_enabled = (
+        free_result.get("ok") is True
+        or free_result.get("free_models_enabled") is True
+        or free_result.get("success") is True
+        or free_result.get("enabled") is True
+        or ("error" not in free_result and "consent_version" in free_result)
+    )
+    report(
+        "free", "ok" if free_enabled else "warn",
+        detail="" if free_enabled else _format_error(free_result),
+    )
 
     return {
         "email": email,
@@ -562,6 +715,7 @@ def _run_full_setup(email: Optional[str] = None, password: Optional[str] = None)
         console.print(f"[red]✗ {e}[/red]")
         return 1
     password = password or _gen_password()
+    _reset_pacing()
 
     _print_banner()
 
@@ -603,7 +757,7 @@ def _run_full_setup(email: Optional[str] = None, password: Optional[str] = None)
     account = _run_single_setup(email, password, capsolver_key, proxy=proxy)
     if account.get("error"):
         console.print()
-        console.print(Panel(f"[red]✗ {account['error']}[/red]", title="[red]Setup failed[/red]", border_style="red"))
+        console.print(Panel(f"[red]✗ {escape(account['error'])}[/red]", title="[red]Setup failed[/red]", border_style="red"))
         return 1
 
     # ── test ────────────────────────────────────────────────────────────
@@ -671,6 +825,15 @@ def _run_batch(count: int) -> int:
             console.print(f"[red]✗ All {len(dead)} proxies are dead![/red]")
             return 1
         console.print(f"  [green]✓ {len(alive)} alive[/green]  [red]✗ {len(dead)} dead[/red]")
+        _log("  [dim]↳ checking exit IP via proxy...[/dim]")
+        ip = _proxy_exit_ip(alive[0], quiet=True)
+        if ip:
+            _log(f"  [green]✓ exit IP {ip}[/green]")
+        elif config.PROXY_VERIFY_IP:
+            _log("[red]✗ exit IP check failed[/red]")
+            return 1
+        else:
+            _log("[yellow]⚠ exit IP unknown — continuing[/yellow]")
     else:
         alive = []
         console.print("[yellow]⚠ Proxy disabled — connecting directly[/yellow]")
@@ -681,9 +844,10 @@ def _run_batch(count: int) -> int:
     console.print(f"  [dim]Workers:[/dim] {workers} ({mode})")
     console.print()
 
-    # reset per-run IP claim state
+    # reset per-run IP claim + signup pacing state
     global _USED_IPS
     _USED_IPS = set()
+    _reset_pacing()
 
     accounts: list[dict] = []
     failed = 0
@@ -789,7 +953,7 @@ def _run_create_key(email: str, password: str, label: str = "auto-cli") -> int:
     report("login", "start")
     login_result = client.login(email, password)
     if not login_result.get("ok"):
-        report("login", "fail", detail=str(login_result.get("error")))
+        report("login", "fail", detail=_format_error(login_result))
         return 1
     report("login", "ok")
 
@@ -797,7 +961,7 @@ def _run_create_key(email: str, password: str, label: str = "auto-cli") -> int:
     key_result = client.create_api_key(label)
     api_key = key_result.get("plaintext") or key_result.get("key", {}).get("plaintext")
     if not api_key:
-        report("key", "fail", detail=json.dumps(key_result)[:160])
+        report("key", "fail", detail=_format_error(key_result))
         return 1
     report("key", "ok", detail=api_key[:18] + "…")
 
@@ -807,7 +971,7 @@ def _run_create_key(email: str, password: str, label: str = "auto-cli") -> int:
         console.print(Panel(f"[bold green]{api_key}[/bold green]", title="[bold]API Key Created[/bold]", border_style="green"))
         return 0
 
-    console.print(f"[red]✗ Failed:[/red] {json.dumps(key_result)[:200]}")
+    console.print(f"[red]✗ Failed:[/red] {escape(_format_error(key_result))}")
     return 1
 
 
@@ -884,17 +1048,22 @@ def _run_enable_free(email: str, password: str) -> int:
     report("login", "start")
     login_result = client.login(email, password)
     if not login_result.get("ok"):
-        report("login", "fail", detail=str(login_result.get("error")))
+        report("login", "fail", detail=_format_error(login_result))
         return 1
     report("login", "ok")
 
     report("free", "start")
     result = client.enable_free_models()
-    if result.get("ok") or result.get("free_models_enabled"):
+    if (
+        result.get("ok") is True
+        or result.get("free_models_enabled") is True
+        or result.get("success") is True
+        or ("error" not in result and "consent_version" in result)
+    ):
         report("free", "ok")
         console.print("[green]✓ Free models enabled![/green]")
         return 0
-    report("free", "fail", detail=json.dumps(result)[:160])
+    report("free", "fail", detail=_format_error(result))
     return 1
 
 
@@ -910,7 +1079,7 @@ def _run_status(email: str, password: str) -> int:
         login_result = client.login(email, password)
         if not login_result.get("ok"):
             progress.stop()
-            console.print(f"[red]✗ Login failed:[/red] {login_result.get('error')}")
+            console.print(f"[red]✗ Login failed:[/red] {escape(_format_error(login_result))}")
             return 1
 
         progress.update(task, description="[cyan]Fetching status...")
